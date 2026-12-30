@@ -1,0 +1,210 @@
+name: Render sharded
+
+# Blender version of codstories/blocky-studio's render-sharded.yml.
+# plan (split on shot boundaries) -> render (one matrix row per segment, Cycles on CPU) -> assemble.
+# The skill, kit and project ship in copperwild-pass-the-light.tar.gz at the repo root.
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_frames:
+        description: Segments shorter than this merge into their neighbour
+        default: "8"
+      max_frames:
+        description: Longest frame range one job may take (split if a shot is longer)
+        default: "600"
+      start_frame:
+        description: First frame of the range (inclusive)
+        default: "1"
+      end_frame:
+        description: Last frame of the range (inclusive)
+        default: "241"
+      samples:
+        description: Cycles samples per frame
+        default: "8"
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  BLENDER_VERSION: "5.2.6"
+  BLENDER: ${{ github.workspace }}/blender/blender-5.2.6-linux-x64/blender
+  PROJECT: projects/pass-the-light
+  RENDER: ${{ github.workspace }}/render
+  PACKAGE: copperwild-pass-the-light.tar.gz
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the package
+        run: tar -xzf "$PACKAGE"
+
+      - id: plan
+        name: Split on shot boundaries
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, math, pathlib
+          info = json.loads(pathlib.Path(os.environ["PROJECT"], "out", "shots_9x16.json").read_text())
+          a, b = int(os.environ["START"]), int(os.environ["END"])
+          lo, hi = int(os.environ["MIN"]), int(os.environ["MAX"])
+          shots = info["shots"]
+          b = min(b, info["end"])
+          clipped = []
+          for sh in shots:
+              s0, e0 = max(sh["f0"], a), min(sh["f1"], b)
+              if s0 <= e0:
+                  clipped.append({"name": sh["name"], "start": s0, "end": e0})
+          merged = []
+          for sc in clipped:
+              if merged and (sc["end"] - sc["start"] + 1) < lo:
+                  merged[-1]["end"] = sc["end"]
+                  merged[-1]["name"] += "+" + sc["name"]
+              elif merged and (merged[-1]["end"] - merged[-1]["start"] + 1) < lo:
+                  merged[-1]["end"] = sc["end"]
+                  merged[-1]["name"] += "+" + sc["name"]
+              else:
+                  merged.append(dict(sc))
+          rows = []
+          for sc in merged:
+              n = sc["end"] - sc["start"] + 1
+              parts = max(1, math.ceil(n / hi))
+              size = math.ceil(n / parts)
+              for k in range(parts):
+                  s0 = sc["start"] + k * size
+                  e0 = min(sc["end"], s0 + size - 1)
+                  if s0 > e0:
+                      continue
+                  rows.append({"index": f"{len(rows):02d}", "start": s0, "end": e0,
+                               "scene": sc["name"] + (f" part {k+1}/{parts}" if parts > 1 else "")})
+          print("matrix=" + json.dumps({"include": rows}))
+          import sys
+          for r in rows:
+              print(f'  {r["index"]} {r["scene"]:<24} frames {r["start"]}-{r["end"]}', file=sys.stderr)
+          print(f'{len(rows)} jobs over {b - a + 1} frames', file=sys.stderr)
+          PY
+        env:
+          START: ${{ inputs.start_frame }}
+          END: ${{ inputs.end_frame }}
+          MIN: ${{ inputs.min_frames }}
+          MAX: ${{ inputs.max_frames }}
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the package
+        run: tar -xzf "$PACKAGE"
+
+      - name: Blender ${{ env.BLENDER_VERSION }}
+        run: |
+          curl -fsSL -o blender.tar.xz \
+            "https://download.blender.org/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          mkdir -p blender && tar -xf blender.tar.xz -C blender
+          rm -f blender.tar.xz
+          "$BLENDER" -v | head -2
+
+      - name: Point the project at the runner's render tree
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path(os.environ["PROJECT"], "film.json")
+          c = json.loads(p.read_text())
+          c["render_dir"] = os.environ["RENDER"]
+          c["samples"] = int(os.environ.get("SAMPLES", c.get("samples", 8)))
+          p.write_text(json.dumps(c, indent=1))
+          print("render_dir", c["render_dir"], "samples", c["samples"], "engine", c.get("engine"))
+          PY
+        env:
+          SAMPLES: ${{ inputs.samples }}
+
+      - name: Build the scene file for this aspect
+        run: |
+          python3 skill/maven-craft/tools/copperwild.py build "$PROJECT" --aspect 9:16
+
+      - name: Render segment ${{ matrix.index }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        run: |
+          python3 skill/maven-craft/tools/copperwild.py render "$PROJECT" \
+            --aspect 9:16 --range "${{ matrix.start }}-${{ matrix.end }}" \
+            --chunk 60 --frame-timeout 300
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.index }}
+          path: render/9x16/frames/*.png
+          retention-days: 1
+          if-no-files-found: error
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the package
+        run: tar -xzf "$PACKAGE"
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-liberation
+          ffmpeg -version | head -1
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: render/9x16/frames
+
+      - name: Count the frames
+        run: |
+          ls render/9x16/frames | wc -l
+          ls render/9x16/frames | head -3
+
+      - name: Point the project at the runner's render tree
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path(os.environ["PROJECT"], "film.json")
+          c = json.loads(p.read_text())
+          c["render_dir"] = os.environ["RENDER"]
+          p.write_text(json.dumps(c, indent=1))
+          print("render_dir", c["render_dir"])
+          PY
+
+      - name: Assemble and mux
+        run: |
+          python3 skill/maven-craft/tools/copperwild.py assemble "$PROJECT" --aspect 9:16 --lufs -14
+          ls -l "$PROJECT/out/film/" || true
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height,nb_frames \
+            -of default=noprint_wrappers=1 "$PROJECT/out/film/"*.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: film
+          path: projects/pass-the-light/out/film/*.mp4
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Delete the segment artifacts so storage stays small
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --paginate \
+            --jq '.artifacts[] | select(.name | startswith("frames-")) | .id' | while read -r id; do
+              echo "deleting artifact $id"
+              gh api -X DELETE "/repos/${{ github.repository }}/actions/artifacts/$id" || true
+            done
