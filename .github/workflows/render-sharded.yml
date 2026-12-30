@@ -32,7 +32,7 @@ env:
   BLENDER: ${{ github.workspace }}/blender/blender-5.2.6-linux-x64/blender
   PROJECT: projects/pass-the-light
   RENDER: ${{ github.workspace }}/render
-  PACKAGE: copperwild-pass-the-light.tar.gz
+  PACKAGE: package.b64
 
 jobs:
   plan:
@@ -43,7 +43,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Unpack the package
-        run: tar -xzf "$PACKAGE"
+        run: |
+          base64 -d "$PACKAGE" > /tmp/package.tar.gz
+          tar -xzf /tmp/package.tar.gz
+          ls skill/maven-craft/kit/expanded
 
       - id: plan
         name: Split on shot boundaries
@@ -105,7 +108,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Unpack the package
-        run: tar -xzf "$PACKAGE"
+        run: |
+          base64 -d "$PACKAGE" > /tmp/package.tar.gz
+          tar -xzf /tmp/package.tar.gz
+          ls skill/maven-craft/kit/expanded
 
       - name: Blender ${{ env.BLENDER_VERSION }}
         run: |
@@ -154,7 +160,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Unpack the package
-        run: tar -xzf "$PACKAGE"
+        run: |
+          base64 -d "$PACKAGE" > /tmp/package.tar.gz
+          tar -xzf /tmp/package.tar.gz
+          ls skill/maven-craft/kit/expanded
 
       - name: Install ffmpeg
         run: |
